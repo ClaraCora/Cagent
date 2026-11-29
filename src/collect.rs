@@ -125,9 +125,56 @@ pub struct Metrics {
     pub procs: u32,
 }
 
+type DiskReading = std::sync::Arc<std::sync::Mutex<Option<(Instant, (u64, u64))>>>;
+struct DiskSampler {
+    reading: DiskReading,
+    _stop: std::sync::mpsc::Sender<()>,
+}
+impl Default for DiskSampler {
+    fn default() -> Self {
+        let mut mounts = MountTable::default();
+        Self::start(move || disk_usage(mounts.paths("/proc/self/mounts")))
+    }
+}
+impl DiskSampler {
+    fn start(mut sample: impl FnMut() -> (u64, u64) + Send + 'static) -> Self {
+        let reading = DiskReading::default();
+        let (stop, receiver) = std::sync::mpsc::channel();
+        let cache = reading.clone();
+        let worker = std::thread::Builder::new().name("disk-sample".into()).spawn(move || loop {
+            let measured = sample();
+            if measured.0 > 0 {
+                *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), measured));
+            }
+            if !matches!(
+                receiver.recv_timeout(std::time::Duration::from_secs(5)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
+        });
+        if let Err(error) = worker {
+            eprintln!("disk sampling unavailable: {error}");
+        }
+        Self { reading, _stop: stop }
+    }
+    fn latest(&self) -> (u64, u64) {
+        self.reading.lock().unwrap_or_else(|e| e.into_inner()).map(|(_, value)| value).unwrap_or_default()
+    }
+    #[cfg(test)]
+    fn wait_for_first(&self) {
+        for _ in 0..100 {
+            if self.latest().0 > 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Collector {
-    mounts: MountTable,
+    disk: DiskSampler,
     boot_id: Option<String>,
     prev_cpu: Option<(u64, u64)>,
     prev_net: Option<(Instant, u64, u64)>,
@@ -142,7 +189,7 @@ impl Collector {
         let (v4, v6) = addresses();
         let mem = meminfo();
         let (cpu_name, cpu_cores) = cpuinfo();
-        let (disk_total, _) = disk_usage(self.mounts.paths("/proc/self/mounts"));
+        let (disk_total, _) = self.disk.latest();
         Facts {
             hostname: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".into()),
             os: os_pretty_name(),
@@ -164,7 +211,7 @@ impl Collector {
         let mem = meminfo();
         let (mem_total, mem_used) = mem_used(&mem);
         let (swap_total, swap_used) = swap_used(&mem);
-        let (disk_total, disk_used) = disk_usage(self.mounts.paths("/proc/self/mounts"));
+        let (disk_total, disk_used) = self.disk.latest();
         let (rx_total, tx_total) = net_totals();
         let (rx, tx) = self.net_rate(rx_total, tx_total, Instant::now());
         let (tcp, udp) = conn_counts();
@@ -582,7 +629,7 @@ pub fn shadowed_mounts(text: &str) -> Vec<String> {
 /// charge ext4's 5% root reserve to the user and show a fresh disk several
 /// percent full.
 ///
-/// Blocking, on the thread that also runs the reporting loop. [`SKIP_FSTYPES`]
+/// Blocking, on the dedicated disk sampler. [`SKIP_FSTYPES`]
 /// is what makes that safe: the mounts that hang in D state until a server
 /// answers -- nfs, cifs, ceph, fuse -- never reach this call. Removing an entry
 /// from that list would let a dead NAS freeze the agent, watchdog included.
@@ -590,7 +637,7 @@ fn disk_usage(mounts: &[String]) -> (u64, u64) {
     let mut total = 0u64;
     let mut used = 0u64;
     for m in mounts {
-        let Ok(s) = rustix::fs::statvfs(m.as_str()) else { continue };
+        let Ok(s) = rustix::fs::statvfs(m.as_str()) else { return (0, 0) };
         let bs = if s.f_frsize > 0 { s.f_frsize } else { s.f_bsize };
         total = total.saturating_add(s.f_blocks.saturating_mul(bs));
         used = used.saturating_add(s.f_blocks.saturating_sub(s.f_bfree).saturating_mul(bs));
@@ -995,8 +1042,28 @@ mod tests {
     }
 
     #[test]
+    fn blocked_disk_sampling_does_not_block_reports_or_start_more_workers() {
+        let (started, entered) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let disk = DiskSampler::start(move || {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+            (20, 5)
+        });
+        entered.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        for _ in 0..100 {
+            assert_eq!(disk.latest(), (0, 0));
+        }
+        assert!(entered.try_recv().is_err());
+        release.send(()).unwrap();
+        disk.wait_for_first();
+        assert_eq!(disk.latest(), (20, 5));
+    }
+
+    #[test]
     fn real_host_collection_is_sane() {
         let mut c = Collector::new();
+        c.disk.wait_for_first();
         let f = c.facts();
         assert!(!f.hostname.is_empty() && f.cpu_cores >= 1 && f.mem_total > 0);
         // Whatever this host reports must parse, and a virtual bridge must not
@@ -1033,6 +1100,7 @@ mod crosscheck {
     #[test]
     fn memory_and_disk_agree_with_free_and_df_on_this_machine() {
         let mut c = Collector::new();
+        c.disk.wait_for_first();
         let m = c.collect();
         let gib = |b: u64| b as f64 / 1024.0 / 1024.0 / 1024.0;
         println!("mem  used={:.2}G total={:.2}G", gib(m.mem_used), gib(m.mem_total));

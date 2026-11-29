@@ -228,7 +228,8 @@ async fn main() -> Result<()> {
             eprintln!("session ended: {e:#}");
         }
         wait = reconnect_wait(wait, connected.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
-        tokio::time::sleep(Duration::from_secs(wait)).await;
+        let entropy = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), wait);
+        tokio::time::sleep(retry_delay(wait, entropy)).await;
     }
 }
 
@@ -246,6 +247,14 @@ fn reconnect_wait(previous: u64, lasted: Duration) -> u64 {
     } else {
         (previous * 2).clamp(1, 60)
     }
+}
+
+fn retry_delay(base: u64, entropy: u64) -> Duration {
+    if base <= 1 {
+        return Duration::from_secs(1);
+    }
+    let ceiling = base * 1000;
+    Duration::from_millis(ceiling - ceiling / 4 + entropy % (ceiling / 4 + 1))
 }
 
 /// Deadline covering all three stages of establishing a connection.
@@ -583,6 +592,9 @@ mod tests {
             })
             .collect();
         assert_eq!(climb, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(retry_delay(1, 123), Duration::from_secs(1));
+        assert_ne!(retry_delay(60, 10), retry_delay(60, 20));
+        assert!(retry_delay(60, u64::MAX) <= Duration::from_secs(60));
 
         // A session that ran resets the wait however high it had climbed:
         // the hub-restart case.

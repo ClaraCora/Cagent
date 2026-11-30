@@ -116,8 +116,16 @@ pub struct Metrics {
     pub disk_used: u64,
     /// Kernel lifetime byte counters. The hub accumulates these; the agent
     /// stores nothing and does not attempt to survive a reboot.
-    pub net_rx_total: u64,
-    pub net_tx_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_rx_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_tx_total: Option<u64>,
+    /// The last successful disk sample remains visible while a mount is
+    /// temporarily unavailable. The flags let the hub suppress recovery
+    /// notifications for a partial or stale sample.
+    pub disk_sample_age: Option<u64>,
+    pub disk_sample_complete: bool,
+    pub disk_failed_mounts: u32,
     pub net_rx: u64,
     pub net_tx: u64,
     pub tcp: u32,
@@ -125,7 +133,28 @@ pub struct Metrics {
     pub procs: u32,
 }
 
-type DiskReading = std::sync::Arc<std::sync::Mutex<Option<(Instant, (u64, u64))>>>;
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DiskMeasure {
+    total: u64,
+    used: u64,
+    failed_mounts: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DiskSnapshot {
+    total: u64,
+    used: u64,
+    age_secs: Option<u64>,
+    failed_mounts: u32,
+}
+
+#[derive(Default)]
+struct DiskStatus {
+    last_good: Option<(Instant, (u64, u64))>,
+    failed_mounts: u32,
+}
+
+type DiskReading = std::sync::Arc<std::sync::Mutex<DiskStatus>>;
 struct DiskSampler {
     reading: DiskReading,
     _stop: std::sync::mpsc::Sender<()>,
@@ -137,14 +166,19 @@ impl Default for DiskSampler {
     }
 }
 impl DiskSampler {
-    fn start(mut sample: impl FnMut() -> (u64, u64) + Send + 'static) -> Self {
-        let reading = DiskReading::default();
+    fn start(mut sample: impl FnMut() -> DiskMeasure + Send + 'static) -> Self {
+        let reading = std::sync::Arc::new(std::sync::Mutex::new(DiskStatus::default()));
         let (stop, receiver) = std::sync::mpsc::channel();
         let cache = reading.clone();
         let worker = std::thread::Builder::new().name("disk-sample".into()).spawn(move || loop {
             let measured = sample();
-            if measured.0 > 0 {
-                *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), measured));
+            let now = Instant::now();
+            {
+                let mut status = cache.lock().unwrap_or_else(|e| e.into_inner());
+                status.failed_mounts = measured.failed_mounts;
+                if measured.total > 0 && measured.failed_mounts == 0 {
+                    status.last_good = Some((now, (measured.total, measured.used)));
+                }
             }
             if !matches!(
                 receiver.recv_timeout(std::time::Duration::from_secs(5)),
@@ -158,13 +192,22 @@ impl DiskSampler {
         }
         Self { reading, _stop: stop }
     }
-    fn latest(&self) -> (u64, u64) {
-        self.reading.lock().unwrap_or_else(|e| e.into_inner()).map(|(_, value)| value).unwrap_or_default()
+    fn latest(&self) -> DiskSnapshot {
+        let status = self.reading.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((sampled, (total, used))) = status.last_good else {
+            return DiskSnapshot { failed_mounts: status.failed_mounts, ..DiskSnapshot::default() };
+        };
+        DiskSnapshot {
+            total,
+            used,
+            age_secs: Some(sampled.elapsed().as_secs()),
+            failed_mounts: status.failed_mounts,
+        }
     }
     #[cfg(test)]
     fn wait_for_first(&self) {
         for _ in 0..100 {
-            if self.latest().0 > 0 {
+            if self.latest().total > 0 {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -189,7 +232,7 @@ impl Collector {
         let (v4, v6) = addresses();
         let mem = meminfo();
         let (cpu_name, cpu_cores) = cpuinfo();
-        let (disk_total, _) = self.disk.latest();
+        let disk = self.disk.latest();
         Facts {
             hostname: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".into()),
             os: os_pretty_name(),
@@ -200,7 +243,7 @@ impl Collector {
             cpu_cores,
             mem_total: mem.total,
             swap_total: mem.swap_total,
-            disk_total,
+            disk_total: disk.total,
             agent_version: env!("CARGO_PKG_VERSION").into(),
             ipv4: v4,
             ipv6: v6,
@@ -211,9 +254,14 @@ impl Collector {
         let mem = meminfo();
         let (mem_total, mem_used) = mem_used(&mem);
         let (swap_total, swap_used) = swap_used(&mem);
-        let (disk_total, disk_used) = self.disk.latest();
-        let (rx_total, tx_total) = net_totals();
-        let (rx, tx) = self.net_rate(rx_total, tx_total, Instant::now());
+        let disk = self.disk.latest();
+        let (rx, tx, net_totals) = match net_totals() {
+            Some((rx_total, tx_total)) => {
+                let (rx, tx) = self.net_rate(Some((rx_total, tx_total)), Instant::now());
+                (rx, tx, Some((rx_total, tx_total)))
+            }
+            None => (0, 0, None),
+        };
         let (tcp, udp) = conn_counts();
 
         Metrics {
@@ -225,10 +273,13 @@ impl Collector {
             mem_used,
             swap_total,
             swap_used,
-            disk_total,
-            disk_used,
-            net_rx_total: rx_total,
-            net_tx_total: tx_total,
+            disk_total: disk.total,
+            disk_used: disk.used,
+            disk_sample_age: disk.age_secs,
+            disk_sample_complete: disk.failed_mounts == 0 && disk.age_secs.is_some_and(|age| age <= 120),
+            disk_failed_mounts: disk.failed_mounts,
+            net_rx_total: net_totals.map(|(rx, _)| rx),
+            net_tx_total: net_totals.map(|(_, tx)| tx),
             net_rx: rx,
             net_tx: tx,
             tcp,
@@ -263,7 +314,10 @@ impl Collector {
         pct
     }
 
-    fn net_rate(&mut self, rx: u64, tx: u64, now: Instant) -> (u64, u64) {
+    fn net_rate(&mut self, totals: Option<(u64, u64)>, now: Instant) -> (u64, u64) {
+        let Some((rx, tx)) = totals else {
+            return (0, 0);
+        };
         let rate = match self.prev_net {
             Some((t, prx, ptx)) => {
                 let secs = now.saturating_duration_since(t).as_secs_f64();
@@ -429,26 +483,35 @@ fn addresses() -> (String, String) {
 }
 
 /// Sums the kernel's lifetime byte counters, one count per byte on the wire.
-fn net_totals() -> (u64, u64) {
-    parse_net_dev(&fs::read_to_string("/proc/net/dev").unwrap_or_default())
+fn net_totals() -> Option<(u64, u64)> {
+    fs::read_to_string("/proc/net/dev").ok().and_then(|text| parse_net_dev(&text))
 }
 
-fn parse_net_dev(text: &str) -> (u64, u64) {
+fn parse_net_dev(text: &str) -> Option<(u64, u64)> {
     let mut rx = 0u64;
     let mut tx = 0u64;
+    let mut selected = 0u32;
+    let mut malformed = false;
     for line in text.lines().skip(2) {
         let Some((name, rest)) = line.split_once(':') else { continue };
         let name = name.trim();
         if !account_iface(name) {
             continue;
         }
+        selected += 1;
         let mut columns = rest.split_whitespace();
-        let Some(received) = columns.next().and_then(|n| n.parse::<u64>().ok()) else { continue };
-        let Some(sent) = columns.nth(7).and_then(|n| n.parse::<u64>().ok()) else { continue };
+        let Some(received) = columns.next().and_then(|n| n.parse::<u64>().ok()) else {
+            malformed = true;
+            continue;
+        };
+        let Some(sent) = columns.nth(7).and_then(|n| n.parse::<u64>().ok()) else {
+            malformed = true;
+            continue;
+        };
         rx = rx.saturating_add(received);
         tx = tx.saturating_add(sent);
     }
-    (rx, tx)
+    (selected > 0 && !malformed).then_some((rx, tx))
 }
 
 fn accounting_config() -> &'static (String, String) {
@@ -633,16 +696,20 @@ pub fn shadowed_mounts(text: &str) -> Vec<String> {
 /// is what makes that safe: the mounts that hang in D state until a server
 /// answers -- nfs, cifs, ceph, fuse -- never reach this call. Removing an entry
 /// from that list would let a dead NAS freeze the agent, watchdog included.
-fn disk_usage(mounts: &[String]) -> (u64, u64) {
+fn disk_usage(mounts: &[String]) -> DiskMeasure {
     let mut total = 0u64;
     let mut used = 0u64;
+    let mut failed_mounts = 0u32;
     for m in mounts {
-        let Ok(s) = rustix::fs::statvfs(m.as_str()) else { return (0, 0) };
+        let Ok(s) = rustix::fs::statvfs(m.as_str()) else {
+            failed_mounts = failed_mounts.saturating_add(1);
+            continue;
+        };
         let bs = if s.f_frsize > 0 { s.f_frsize } else { s.f_bsize };
         total = total.saturating_add(s.f_blocks.saturating_mul(bs));
         used = used.saturating_add(s.f_blocks.saturating_sub(s.f_bfree).saturating_mul(bs));
     }
-    (total, used)
+    DiskMeasure { total, used, failed_mounts }
 }
 
 /// Socket counts from /proc/net/sockstat, a handful of short lines. Counting
@@ -892,7 +959,11 @@ mod tests {
                 vmbr0: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n\
              eth0.100: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n\
               vlan100: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n";
-        assert_eq!(parse_net_dev(dev), (1000, 2000));
+        assert_eq!(parse_net_dev(dev), Some((1000, 2000)));
+
+        let incomplete = dev.replace("eth0: 1000", "eth0: invalid");
+        assert_eq!(parse_net_dev(&incomplete), None, "a partial procfs row is not a zero sample");
+        assert_eq!(parse_net_dev("Inter-|\n face |bytes\n"), None, "no interface is not zero traffic");
     }
 
     /// The two questions asked of an interface name, and why one list cannot
@@ -916,12 +987,24 @@ mod tests {
     fn net_rate_is_zero_on_first_sample_and_after_a_reboot() {
         let mut c = Collector::new();
         let t0 = Instant::now();
-        assert_eq!(c.net_rate(1000, 2000, t0), (0, 0));
+        assert_eq!(c.net_rate(Some((1000, 2000)), t0), (0, 0));
         let t1 = t0 + std::time::Duration::from_secs(2);
-        assert_eq!(c.net_rate(1200, 2400, t1), (100, 200));
+        assert_eq!(c.net_rate(Some((1200, 2400)), t1), (100, 200));
+        assert_eq!(c.net_rate(None, t1 + std::time::Duration::from_secs(2)), (0, 0));
         // Counter restarted: no negative value, no spurious spike.
         let t2 = t1 + std::time::Duration::from_secs(2);
-        assert_eq!(c.net_rate(50, 60, t2), (0, 0));
+        assert_eq!(c.net_rate(Some((50, 60)), t2), (0, 0));
+    }
+
+    #[test]
+    fn missing_network_sample_is_omitted_but_zero_is_kept() {
+        let missing = serde_json::to_value(Metrics::default()).unwrap();
+        assert!(missing.get("net_rx_total").is_none());
+        assert!(missing.get("net_tx_total").is_none());
+        let zero = Metrics { net_rx_total: Some(0), net_tx_total: Some(0), ..Metrics::default() };
+        let zero = serde_json::to_value(zero).unwrap();
+        assert_eq!(zero["net_rx_total"], 0);
+        assert_eq!(zero["net_tx_total"], 0);
     }
 
     /// Two independent guards reject a mount: its filesystem type, and whether
@@ -1048,16 +1131,24 @@ mod tests {
         let disk = DiskSampler::start(move || {
             started.send(()).unwrap();
             blocked.recv().unwrap();
-            (20, 5)
+            DiskMeasure { total: 20, used: 5, failed_mounts: 0 }
         });
         entered.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         for _ in 0..100 {
-            assert_eq!(disk.latest(), (0, 0));
+            assert_eq!(disk.latest().total, 0);
         }
         assert!(entered.try_recv().is_err());
         release.send(()).unwrap();
         disk.wait_for_first();
-        assert_eq!(disk.latest(), (20, 5));
+        assert_eq!(disk.latest().total, 20);
+    }
+
+    #[test]
+    fn one_failed_mount_keeps_the_last_complete_sample_and_marks_it_stale() {
+        let good = disk_usage(&["/".to_owned()]);
+        assert!(good.total > 0 && good.failed_mounts == 0);
+        let partial = disk_usage(&["/".to_owned(), "/path/that/does/not/exist".to_owned()]);
+        assert!(partial.total > 0 && partial.failed_mounts == 1);
     }
 
     #[test]
@@ -1106,7 +1197,7 @@ mod crosscheck {
         println!("mem  used={:.2}G total={:.2}G", gib(m.mem_used), gib(m.mem_total));
         println!("disk used={:.2}G total={:.2}G", gib(m.disk_used), gib(m.disk_total));
         println!("swap used={:.2}G total={:.2}G", gib(m.swap_used), gib(m.swap_total));
-        println!("net  rx_total={} tx_total={}", m.net_rx_total, m.net_tx_total);
+        println!("net  rx_total={:?} tx_total={:?}", m.net_rx_total, m.net_tx_total);
 
         const TOLERANCE: u64 = 64 * 1024 * 1024;
         let close = |ours: u64, theirs: u64, what: &str| {
@@ -1136,12 +1227,12 @@ mod crosscheck {
         // df(1) counts the root reserve as free, which is f_bfree rather than
         // f_bavail. Compared against a single filesystem, since df is asked
         // about one while the metric sums every mount.
-        let (disk_total, disk_used) = disk_usage(&["/".to_owned()]);
+        let disk = disk_usage(&["/".to_owned()]);
         let df = tool("df", &["-B1", "--output=size,used", "/"]);
         let mut row = df.lines().nth(1).expect("df prints a data row").split_whitespace();
         let parse = |v: Option<&str>| v.expect("df column").parse::<u64>().expect("a byte count");
-        assert_eq!(disk_total, parse(row.next()), "f_blocks is not df's size");
-        close(disk_used, parse(row.next()), "disk");
+        assert_eq!(disk.total, parse(row.next()), "f_blocks is not df's size");
+        close(disk.used, parse(row.next()), "disk");
     }
 
     /// A missing tool is a failure rather than grounds for passing quietly:

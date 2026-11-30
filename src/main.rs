@@ -536,8 +536,8 @@ mod tests {
                 boot_id: "test-boot".into(),
                 cpu,
                 load: [0.03, 1.12, 13.37],
-                net_rx_total: (1 << 53) + 1,
-                net_tx_total: i64::MAX as u64 - 1,
+                net_rx_total: Some((1 << 53) + 1),
+                net_tx_total: Some(i64::MAX as u64 - 1),
                 ..Default::default()
             };
             let old = serde_json::json!({"jsonrpc":"2.0","method":"report","params":metrics});

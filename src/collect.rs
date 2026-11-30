@@ -145,13 +145,26 @@ struct DiskSnapshot {
     total: u64,
     used: u64,
     age_secs: Option<u64>,
+    complete: bool,
     failed_mounts: u32,
 }
 
 #[derive(Default)]
 struct DiskStatus {
+    complete: bool,
     last_good: Option<(Instant, (u64, u64))>,
     failed_mounts: u32,
+}
+
+impl DiskStatus {
+    fn record(&mut self, measured: Option<DiskMeasure>, now: Instant) {
+        self.complete = false;
+        self.failed_mounts = measured.map_or(0, |m| m.failed_mounts);
+        if let Some(m) = measured.filter(|m| m.failed_mounts == 0) {
+            self.last_good = Some((now, (m.total, m.used)));
+            self.complete = m.total > 0;
+        }
+    }
 }
 
 type DiskReading = std::sync::Arc<std::sync::Mutex<DiskStatus>>;
@@ -162,11 +175,11 @@ struct DiskSampler {
 impl Default for DiskSampler {
     fn default() -> Self {
         let mut mounts = MountTable::default();
-        Self::start(move || disk_usage(mounts.paths("/proc/self/mounts")))
+        Self::start(move || mounts.paths("/proc/self/mounts").ok().map(disk_usage))
     }
 }
 impl DiskSampler {
-    fn start(mut sample: impl FnMut() -> DiskMeasure + Send + 'static) -> Self {
+    fn start(mut sample: impl FnMut() -> Option<DiskMeasure> + Send + 'static) -> Self {
         let reading = std::sync::Arc::new(std::sync::Mutex::new(DiskStatus::default()));
         let (stop, receiver) = std::sync::mpsc::channel();
         let cache = reading.clone();
@@ -175,10 +188,7 @@ impl DiskSampler {
             let now = Instant::now();
             {
                 let mut status = cache.lock().unwrap_or_else(|e| e.into_inner());
-                status.failed_mounts = measured.failed_mounts;
-                if measured.total > 0 && measured.failed_mounts == 0 {
-                    status.last_good = Some((now, (measured.total, measured.used)));
-                }
+                status.record(measured, now);
             }
             if !matches!(
                 receiver.recv_timeout(std::time::Duration::from_secs(5)),
@@ -201,6 +211,7 @@ impl DiskSampler {
             total,
             used,
             age_secs: Some(sampled.elapsed().as_secs()),
+            complete: status.complete && sampled.elapsed().as_secs() <= 120,
             failed_mounts: status.failed_mounts,
         }
     }
@@ -221,6 +232,7 @@ pub struct Collector {
     boot_id: Option<String>,
     prev_cpu: Option<(u64, u64)>,
     prev_net: Option<(Instant, u64, u64)>,
+    net_scope: NetScope,
 }
 
 impl Collector {
@@ -255,17 +267,18 @@ impl Collector {
         let (mem_total, mem_used) = mem_used(&mem);
         let (swap_total, swap_used) = swap_used(&mem);
         let disk = self.disk.latest();
-        let (rx, tx, net_totals) = match net_totals() {
-            Some((rx_total, tx_total)) => {
-                let (rx, tx) = self.net_rate(Some((rx_total, tx_total)), Instant::now());
-                (rx, tx, Some((rx_total, tx_total)))
-            }
-            None => (0, 0, None),
-        };
+        let mut boot = self.boot_id(|| read_trim("/proc/sys/kernel/random/boot_id"));
+        let net = fs::read_to_string("/proc/net/dev").ok();
+        let totals = self.net_scope.observe(net.as_deref().and_then(parse_net_dev));
+        if let Some(scope) = self.net_scope.active {
+            use std::fmt::Write;
+            let _ = write!(boot, ":if:{scope:x}");
+        }
+        let (rx, tx) = self.net_rate(totals, Instant::now());
         let (tcp, udp) = conn_counts();
 
         Metrics {
-            boot_id: self.boot_id(|| read_trim("/proc/sys/kernel/random/boot_id")),
+            boot_id: boot,
             uptime: uptime(),
             cpu: self.cpu_percent(),
             load: loadavg(),
@@ -276,10 +289,10 @@ impl Collector {
             disk_total: disk.total,
             disk_used: disk.used,
             disk_sample_age: disk.age_secs,
-            disk_sample_complete: disk.failed_mounts == 0 && disk.age_secs.is_some_and(|age| age <= 120),
+            disk_sample_complete: disk.complete,
             disk_failed_mounts: disk.failed_mounts,
-            net_rx_total: net_totals.map(|(rx, _)| rx),
-            net_tx_total: net_totals.map(|(_, tx)| tx),
+            net_rx_total: totals.map(|(rx, _)| rx),
+            net_tx_total: totals.map(|(_, tx)| tx),
             net_rx: rx,
             net_tx: tx,
             tcp,
@@ -316,6 +329,7 @@ impl Collector {
 
     fn net_rate(&mut self, totals: Option<(u64, u64)>, now: Instant) -> (u64, u64) {
         let Some((rx, tx)) = totals else {
+            self.prev_net = None;
             return (0, 0);
         };
         let rate = match self.prev_net {
@@ -482,36 +496,60 @@ fn addresses() -> (String, String) {
     (v4, v6)
 }
 
-/// Sums the kernel's lifetime byte counters, one count per byte on the wire.
-fn net_totals() -> Option<(u64, u64)> {
-    fs::read_to_string("/proc/net/dev").ok().and_then(|text| parse_net_dev(&text))
+/// The Hub keys its last raw counters by boot ID. Include the actual set of
+/// interfaces in that identity so hotplug and Agent restarts cannot turn an
+/// interface's pre-existing lifetime bytes into a positive billing delta.
+#[derive(Default)]
+struct NetScope {
+    active: Option<u64>,
+    previous: Option<u64>,
 }
 
-fn parse_net_dev(text: &str) -> Option<(u64, u64)> {
+impl NetScope {
+    fn observe(&mut self, sample: Option<(u64, (u64, u64))>) -> Option<(u64, u64)> {
+        let scope = sample.map(|(scope, _)| scope);
+        let previous = std::mem::replace(&mut self.previous, scope);
+        let (scope, totals) = sample?;
+        // Omit transitional and incomplete frames. Two matching reads also
+        // permit a permanent topology change to resume without intervention.
+        if self.active.is_some() && previous != Some(scope) {
+            return None;
+        }
+        self.active = Some(scope);
+        Some(totals)
+    }
+}
+
+fn parse_net_dev(text: &str) -> Option<(u64, (u64, u64))> {
     let mut rx = 0u64;
     let mut tx = 0u64;
-    let mut selected = 0u32;
-    let mut malformed = false;
-    for line in text.lines().skip(2) {
-        let Some((name, rest)) = line.split_once(':') else { continue };
+    let mut names = Vec::new();
+    let (include, exclude) = accounting_config();
+    for line in text.lines().skip(2).filter(|l| !l.trim().is_empty()) {
+        let (name, rest) = line.split_once(':')?;
         let name = name.trim();
-        if !account_iface(name) {
+        if !interface_selected(name, include, exclude) {
             continue;
         }
-        selected += 1;
+        names.push(name);
         let mut columns = rest.split_whitespace();
-        let Some(received) = columns.next().and_then(|n| n.parse::<u64>().ok()) else {
-            malformed = true;
-            continue;
-        };
-        let Some(sent) = columns.nth(7).and_then(|n| n.parse::<u64>().ok()) else {
-            malformed = true;
-            continue;
-        };
-        rx = rx.saturating_add(received);
-        tx = tx.saturating_add(sent);
+        rx = rx.checked_add(columns.next()?.parse::<u64>().ok()?)?;
+        tx = tx.checked_add(columns.nth(7)?.parse::<u64>().ok()?)?;
     }
-    (selected > 0 && !malformed).then_some((rx, tx))
+    names.sort_unstable();
+    if names.is_empty() || names.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
+    // An explicitly named interface is required even on the very first read.
+    if include.split(',').map(str::trim).any(|n| {
+        !n.is_empty() && !n.ends_with('*') && interface_selected(n, include, exclude) && !names.contains(&n)
+    }) {
+        return None;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    names.hash(&mut hasher);
+    Some((hasher.finish(), (rx, tx)))
 }
 
 fn accounting_config() -> &'static (String, String) {
@@ -596,29 +634,27 @@ struct MountTable {
 }
 
 impl MountTable {
-    fn paths(&mut self, path: &str) -> &[String] {
+    fn paths(&mut self, path: &str) -> std::io::Result<&[String]> {
         #[cfg(target_os = "linux")]
         if let Some((file, opened)) = self.watch.as_ref() {
             // Periodically reopen as a backstop for restricted or emulated procfs.
             if opened.elapsed().as_secs() < 60 && mounts_unchanged(file) {
-                return &self.paths;
+                return Ok(&self.paths);
             }
         }
         self.watch = None;
         // Open before reading: any change racing this read is already pending
         // on the new descriptor. A failed read retries on the next sample.
         let mut text = String::new();
-        self.paths = fs::File::open(path)
-            .and_then(|mut file| {
-                std::io::Read::read_to_string(&mut file, &mut text)?;
-                #[cfg(target_os = "linux")]
-                if rustix::fs::fstatfs(&file).is_ok_and(|fs| fs.f_type == rustix::fs::PROC_SUPER_MAGIC) {
-                    self.watch = Some((file, Instant::now()));
-                }
-                Ok(parse_mounts(&text))
-            })
-            .unwrap_or_default();
-        &self.paths
+        self.paths = fs::File::open(path).and_then(|mut file| {
+            std::io::Read::read_to_string(&mut file, &mut text)?;
+            #[cfg(target_os = "linux")]
+            if rustix::fs::fstatfs(&file).is_ok_and(|fs| fs.f_type == rustix::fs::PROC_SUPER_MAGIC) {
+                self.watch = Some((file, Instant::now()));
+            }
+            Ok(parse_mounts(&text))
+        })?;
+        Ok(&self.paths)
     }
 }
 
@@ -959,11 +995,49 @@ mod tests {
                 vmbr0: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n\
              eth0.100: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n\
               vlan100: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n";
-        assert_eq!(parse_net_dev(dev), Some((1000, 2000)));
+        assert_eq!(parse_net_dev(dev).map(|(_, totals)| totals), Some((1000, 2000)));
 
         let incomplete = dev.replace("eth0: 1000", "eth0: invalid");
         assert_eq!(parse_net_dev(&incomplete), None, "a partial procfs row is not a zero sample");
         assert_eq!(parse_net_dev("Inter-|\n face |bytes\n"), None, "no interface is not zero traffic");
+    }
+
+    #[test]
+    fn two_nics_disappear_and_return_without_billing_their_lifetime_twice() {
+        let mut scope = NetScope::default();
+        let read = |first: u64, second: Option<u64>| {
+            let row = |name, n| format!("{name}: {n} 0 0 0 0 0 0 0 {n} 0 0 0 0 0 0 0\n");
+            parse_net_dev(&format!(
+                "header\nheader\n{}{}",
+                row("eth0", first),
+                second.map(|n| row("eth1", n)).unwrap_or_default()
+            ))
+        };
+        let dual = read(3000, Some(9000));
+        assert_eq!(scope.observe(dual), Some((12000, 12000)));
+        let original = scope.active;
+        assert_eq!(scope.observe(read(3010, None)), None);
+        assert_eq!(scope.observe(read(3020, None)), Some((3020, 3020)));
+        assert_ne!(scope.active, original);
+        assert_eq!(scope.observe(read(3030, Some(9020))), None);
+        assert_eq!(scope.observe(read(3040, Some(9020))), Some((12060, 12060)));
+        assert_eq!(scope.active, original);
+        assert_eq!(scope.observe(read(3050, Some(9030))), Some((12080, 12080)));
+    }
+
+    #[test]
+    fn failed_mount_table_invalidates_recent_capacity_until_success() {
+        let mut status = DiskStatus::default();
+        let now = Instant::now();
+        status.record(Some(DiskMeasure { total: 20, used: 5, failed_mounts: 0 }), now);
+        status.record(None, now);
+        assert!(!status.complete);
+        assert_eq!(status.last_good, Some((now, (20, 5))));
+        status.record(Some(DiskMeasure::default()), now);
+        assert!(!status.complete);
+        assert_eq!(status.last_good, Some((now, (0, 0))));
+        status.record(Some(DiskMeasure { total: 30, used: 10, failed_mounts: 0 }), now);
+        assert!(status.complete);
     }
 
     /// The two questions asked of an interface name, and why one list cannot
@@ -1016,11 +1090,11 @@ mod tests {
         let path = path.to_str().unwrap();
         let mut mounts = MountTable::default();
         fs::write(path, "/dev/a /one ext4 rw 0 0\n").unwrap();
-        assert_eq!(mounts.paths(path), ["/one"]);
+        assert_eq!(mounts.paths(path).unwrap(), ["/one"]);
         fs::remove_file(path).unwrap();
-        assert!(mounts.paths(path).is_empty());
+        assert!(mounts.paths(path).is_err());
         fs::write(path, "/dev/b /two xfs rw 0 0\n").unwrap();
-        assert_eq!(mounts.paths(path), ["/two"]);
+        assert_eq!(mounts.paths(path).unwrap(), ["/two"]);
         fs::remove_file(path).unwrap();
     }
 
@@ -1047,7 +1121,7 @@ mod tests {
         let dst = base.to_str().unwrap();
         let mut mounts = MountTable::default();
         let table = "/proc/self/mounts";
-        let initial = mounts.paths(table).to_vec();
+        let initial = mounts.paths(table).unwrap().to_vec();
         assert!(mounts_unchanged(&mounts.watch.as_ref().unwrap().0));
         assert!(std::process::Command::new("mount")
             .args(["-t", "tmpfs", "-o", "size=1m", "none", dst])
@@ -1057,12 +1131,12 @@ mod tests {
         let mounted = fs::read_to_string(table).unwrap();
         assert!(mounted.lines().any(|l| l.split_whitespace().nth(1) == Some(dst)));
         let opened = mounts.watch.as_ref().unwrap().1;
-        assert_eq!(mounts.paths(table), parse_mounts(&mounted));
+        assert_eq!(mounts.paths(table).unwrap(), parse_mounts(&mounted));
         assert!(mounts.watch.as_ref().unwrap().1 > opened);
         assert!(mounts_unchanged(&mounts.watch.as_ref().unwrap().0));
         assert!(std::process::Command::new("umount").arg(dst).status().unwrap().success());
         let opened = mounts.watch.as_ref().unwrap().1;
-        assert_eq!(mounts.paths(table), initial);
+        assert_eq!(mounts.paths(table).unwrap(), initial);
         assert!(mounts.watch.as_ref().unwrap().1 > opened);
         fs::remove_dir(base).unwrap();
     }
@@ -1131,7 +1205,7 @@ mod tests {
         let disk = DiskSampler::start(move || {
             started.send(()).unwrap();
             blocked.recv().unwrap();
-            DiskMeasure { total: 20, used: 5, failed_mounts: 0 }
+            Some(DiskMeasure { total: 20, used: 5, failed_mounts: 0 })
         });
         entered.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         for _ in 0..100 {

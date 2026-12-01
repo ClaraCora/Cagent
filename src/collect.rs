@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -15,11 +16,8 @@ use serde::Serialize;
 /// `tailscale` belongs to the tunnel group for the same reason `wg` does: it is
 /// WireGuard under another name, on an interface not called `wg0`.
 ///
-/// ponytail: a name list, so the next tunnel will be missed as well. The kernel
-/// knows the answer -- a real NIC has /sys/class/net/<name>/device, a virtual
-/// one does not -- but a card wrongly failing that test loses a node's entire
-/// traffic, where a missing name only doubles it. Worth the swap only after
-/// verification against every card in the fleet.
+/// Automatic byte accounting also consults the kernel topology. These names
+/// remain useful on hosts that restrict access to sysfs.
 const SKIP_IFACES: &[&str] = &[
     "lo",
     "docker",
@@ -269,7 +267,9 @@ impl Collector {
         let disk = self.disk.latest();
         let mut boot = self.boot_id(|| read_trim("/proc/sys/kernel/random/boot_id"));
         let net = fs::read_to_string("/proc/net/dev").ok();
-        let totals = self.net_scope.observe(net.as_deref().and_then(parse_net_dev));
+        let (include, exclude) = accounting_config();
+        let sample = net.as_deref().and_then(|s| parse_net_dev_with(s, include, exclude, Path::new(SYS_NET)));
+        let totals = self.net_scope.observe(sample);
         if let Some(scope) = self.net_scope.active {
             use std::fmt::Write;
             let _ = write!(boot, ":if:{scope:x}");
@@ -520,15 +520,14 @@ impl NetScope {
     }
 }
 
-fn parse_net_dev(text: &str) -> Option<(u64, (u64, u64))> {
+fn parse_net_dev_with(text: &str, include: &str, exclude: &str, sys: &Path) -> Option<(u64, (u64, u64))> {
     let mut rx = 0u64;
     let mut tx = 0u64;
     let mut names = Vec::new();
-    let (include, exclude) = accounting_config();
     for line in text.lines().skip(2).filter(|l| !l.trim().is_empty()) {
         let (name, rest) = line.split_once(':')?;
         let name = name.trim();
-        if !interface_selected(name, include, exclude) {
+        if !interface_selected(name, include, exclude, sys) {
             continue;
         }
         names.push(name);
@@ -542,7 +541,10 @@ fn parse_net_dev(text: &str) -> Option<(u64, (u64, u64))> {
     }
     // An explicitly named interface is required even on the very first read.
     if include.split(',').map(str::trim).any(|n| {
-        !n.is_empty() && !n.ends_with('*') && interface_selected(n, include, exclude) && !names.contains(&n)
+        !n.is_empty()
+            && !n.ends_with('*')
+            && interface_selected(n, include, exclude, sys)
+            && !names.contains(&n)
     }) {
         return None;
     }
@@ -561,7 +563,7 @@ fn accounting_config() -> &'static (String, String) {
         )
     })
 }
-fn interface_selected(name: &str, include: &str, exclude: &str) -> bool {
+fn interface_selected(name: &str, include: &str, exclude: &str, sys: &Path) -> bool {
     let matches = |list: &str| {
         list.split(',')
             .map(str::trim)
@@ -574,20 +576,17 @@ fn interface_selected(name: &str, include: &str, exclude: &str) -> bool {
     if !include.trim().is_empty() {
         matches(include)
     } else {
-        !skip_iface(name) && !is_stacked(name)
+        !skip_iface(name) && !is_stacked(name) && !counted_on_carrier(sys, name)
     }
 }
-fn account_iface(name: &str) -> bool {
-    let (include, exclude) = accounting_config();
-    interface_selected(name, include, exclude)
-}
 pub fn active_interfaces() -> Vec<String> {
+    let (include, exclude) = accounting_config();
     fs::read_to_string("/proc/net/dev")
         .unwrap_or_default()
         .lines()
         .skip(2)
         .filter_map(|line| line.split_once(':').map(|(n, _)| n.trim()))
-        .filter(|n| account_iface(n))
+        .filter(|n| interface_selected(n, include, exclude, Path::new(SYS_NET)))
         .map(str::to_owned)
         .collect()
 }
@@ -616,6 +615,34 @@ fn skip_iface(name: &str) -> bool {
 /// ownership.
 fn is_stacked(name: &str) -> bool {
     name.contains('.') || ["bond", "br", "vlan", "vmbr"].iter().any(|p| name.starts_with(p))
+}
+
+const SYS_NET: &str = "/sys/class/net";
+
+/// Count a carrier in this namespace once, regardless of what its upper
+/// interfaces are named. A lone container veth/macvlan has neither a visible
+/// lower link nor a bridge-port entry; lack of a hardware device alone is
+/// not evidence that another interface counted its bytes.
+fn counted_on_carrier(sys: &Path, name: &str) -> bool {
+    let dev = sys.join(name);
+    let uevent = fs::read_to_string(dev.join("uevent")).unwrap_or_default();
+    let devtype = uevent.lines().find_map(|line| line.strip_prefix("DEVTYPE="));
+    if matches!(devtype, Some("bridge" | "bond"))
+        || fs::read_dir(&dev).is_ok_and(|mut entries| {
+            entries.any(|e| e.is_ok_and(|e| e.file_name().as_encoded_bytes().starts_with(b"lower_")))
+        })
+    {
+        return true;
+    }
+    if dev.join("device").exists() {
+        return false; // A raw-IP hardware modem may share WireGuard's link type.
+    }
+    if dev.join("brport").exists() || matches!(devtype, Some("vxlan" | "geneve" | "wireguard")) {
+        return true;
+    }
+    // ARPHRD_NONE, TUNNEL/TUNNEL6, SIT, IPGRE and IP6GRE (linux/if_arp.h).
+    fs::read_to_string(dev.join("type"))
+        .is_ok_and(|raw| matches!(raw.trim(), "65534" | "768" | "769" | "776" | "778" | "823"))
 }
 
 /// A pseudo filesystem, named outright or as a flavour of one such as
@@ -876,6 +903,11 @@ fn virtualization() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Synthetic procfs rows must not depend on the runner's own net devices.
+    fn parse_net_dev(text: &str) -> Option<(u64, (u64, u64))> {
+        parse_net_dev_with(text, "", "", Path::new("/dev/null"))
+    }
 
     #[test]
     fn memory_matches_free_not_sysinfo() {
@@ -1338,11 +1370,51 @@ mod crosscheck {
     }
     #[test]
     fn explicit_network_scope_has_predictable_precedence() {
+        let interface_selected = |name, include, exclude| {
+            super::interface_selected(name, include, exclude, Path::new("/dev/null"))
+        };
         assert!(!interface_selected("docker0", "", ""));
         assert!(interface_selected("docker0", "docker*", ""));
         assert!(!interface_selected("eth1", "eth*", "eth1"));
         assert!(!interface_selected("ens3", "eth0", ""));
         assert!(interface_selected("eth0", "eth0", ""));
         assert!(!interface_selected("eth01", "eth0", ""));
+    }
+
+    #[test]
+    fn automatic_accounting_counts_carriers_once_and_respects_explicit_rules() {
+        let sys = std::env::temp_dir().join(format!("cagent-nettopology-{}", std::process::id()));
+        fs::create_dir(&sys).unwrap();
+        for name in ["wan0", "mesh0", "lan0", "child", "guestport", "cellular", "geneve1", "uplink"] {
+            fs::create_dir(sys.join(name)).unwrap();
+        }
+        fs::create_dir(sys.join("wan0/device")).unwrap();
+        fs::write(sys.join("mesh0/type"), "65534\n").unwrap();
+        fs::write(sys.join("lan0/uevent"), "DEVTYPE=bridge\n").unwrap();
+        fs::create_dir(sys.join("child/lower_wan0")).unwrap();
+        fs::create_dir(sys.join("guestport/brport")).unwrap();
+        fs::create_dir(sys.join("cellular/device")).unwrap();
+        fs::write(sys.join("cellular/type"), "65534\n").unwrap();
+        fs::write(sys.join("geneve1/uevent"), "DEVTYPE=geneve\n").unwrap();
+        // veth/macvlan in a container: no hardware and no visible carrier.
+        fs::write(sys.join("uplink/type"), "1\n").unwrap();
+
+        let rows = |ifaces: &[&str]| {
+            let mut s = String::from("Inter-|\n face |bytes\n");
+            for (i, name) in ifaces.iter().enumerate() {
+                let n = 100 * (i + 1);
+                s.push_str(&format!("{name}: {n} 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0\n", n * 2));
+            }
+            s
+        };
+        let all = rows(&["wan0", "mesh0", "lan0", "child", "guestport", "cellular", "geneve1"]);
+        let auto = parse_net_dev_with(&all, "", "", &sys).unwrap();
+        // Only wan0 and the hardware modem contribute, identical scope to
+        // selecting the same pair by name before upgrading.
+        assert_eq!(auto.1, (700, 1400));
+        assert_eq!(auto, parse_net_dev_with(&all, "wan0,cellular", "", &sys).unwrap());
+        assert_eq!(parse_net_dev_with(&all, "mesh*,wan0", "wan0", &sys).unwrap().1, (200, 400));
+        assert_eq!(parse_net_dev_with(&rows(&["uplink"]), "", "", &sys).unwrap().1, (100, 200));
+        fs::remove_dir_all(sys).unwrap();
     }
 }

@@ -7,6 +7,7 @@ mod report;
 mod terminal;
 
 use probe_policy::Probes;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -269,6 +270,38 @@ fn retry_delay(base: u64, entropy: u64) -> Duration {
 /// slowest measured sixty. This is not a latency budget but the point past
 /// which nothing is expected to arrive.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(120);
+const ADDRESS_FALLBACK: Duration = Duration::from_secs(5);
+
+/// Keep the resolver's first choice, then give the other family a turn even
+/// if a DNS response starts with several addresses on the same broken route.
+async fn dial_addresses<T, F: std::future::Future<Output = std::io::Result<T>>>(
+    mut addresses: Vec<SocketAddr>,
+    mut dial: impl FnMut(SocketAddr) -> F,
+) -> Result<T> {
+    let Some(first) = addresses.first() else { bail!("hub has no addresses") };
+    if let Some(index) = addresses.iter().position(|a| a.is_ipv4() != first.is_ipv4()) {
+        addresses[1..=index].rotate_right(1);
+    }
+    let mut addresses = addresses.into_iter().peekable();
+    let mut last_error = None;
+    while let Some(address) = addresses.next() {
+        let attempt = dial(address);
+        let result = if addresses.peek().is_some() {
+            tokio::time::timeout(ADDRESS_FALLBACK, attempt)
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+        } else {
+            // DNS, this last attempt, TLS and HTTP share CONNECT_DEADLINE.
+            attempt.await
+        };
+        match result {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some((address, error)),
+        }
+    }
+    let (address, error) = last_error.expect("nonempty address list");
+    Err(error).with_context(|| format!("connecting to {address}"))
+}
 
 /// Bound incoming probe lists and terminal commands independently of the
 /// working buffer. Larger permitted frames are read in chunks.
@@ -312,7 +345,18 @@ async fn session(
         .insert("authorization", format!("Bearer {token}").parse().context("token is not header-safe")?);
     request.headers_mut().insert(report::HEADER, report::CODEC.parse()?);
     let config = socket_config();
-    let connect = tokio_tungstenite::connect_async_with_config(request, Some(config), false);
+    let connect = async {
+        let uri = request.uri();
+        let host = uri.host().context("missing hub host")?.trim_start_matches('[').trim_end_matches(']');
+        let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+        let addresses = tokio::net::lookup_host((host, port)).await.context("resolve hub")?.collect();
+        let stream = dial_addresses(addresses, TcpStream::connect).await?;
+        // Use the original request for TLS SNI, certificate verification,
+        // WebSocket Host, authorization and codec negotiation.
+        tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None)
+            .await
+            .context("hub handshake")
+    };
     let (mut ws, response) = tokio::time::timeout(CONNECT_DEADLINE, connect)
         .await
         .with_context(|| format!("no connection after {}s", CONNECT_DEADLINE.as_secs()))?
@@ -538,6 +582,39 @@ async fn handshake(addresses: impl Iterator<Item = std::net::SocketAddr>) -> i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_first_family_leaves_time_for_the_other_family() {
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let other_v6 = "[2001:db8::2]:443".parse().unwrap();
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut tried = Vec::new();
+        let start = Instant::now();
+        let answer = dial_addresses(vec![v6, other_v6, v4], |addr| {
+            tried.push(addr);
+            async move {
+                if addr.is_ipv6() {
+                    std::future::pending::<()>().await;
+                }
+                Ok(addr)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, v4);
+        assert_eq!(tried, [v6, v4]);
+        assert_eq!(start.elapsed(), ADDRESS_FALLBACK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_slow_address_can_use_the_whole_connection_budget() {
+        let address = "192.0.2.1:80".parse().unwrap();
+        let dial = dial_addresses(vec![address], |addr| async move {
+            tokio::time::sleep(ADDRESS_FALLBACK * 2).await;
+            Ok(addr)
+        });
+        assert_eq!(tokio::time::timeout(CONNECT_DEADLINE, dial).await.unwrap().unwrap(), address);
+    }
 
     #[test]
     fn compact_reports_round_trip_all_fields_and_exact_byte_counters() {

@@ -686,6 +686,11 @@ fn parse_mounts(text: &str) -> Vec<String> {
         if !dev.starts_with('/') && fstype != "zfs" && fstype != "btrfs" {
             continue;
         }
+        // A mounted snapshot may precede the live dataset and report its own
+        // space view. It must never become the representative for the pool.
+        if fstype == "zfs" && dev.contains('@') {
+            continue;
+        }
         let device = if fstype == "zfs" { dev.split('/').next().unwrap_or(dev) } else { dev };
         visible.push((device, mount));
     }
@@ -1167,6 +1172,17 @@ mod tests {
         // and only `fuse` as a whole covers the pool. A block device behind a
         // fuse driver mounts as `fuseblk` and still counts.
         assert_eq!(mounts, vec!["/", "/data", "/tank"]);
+    }
+
+    #[test]
+    fn mounted_zfs_snapshots_never_stand_in_for_a_live_pool() {
+        let mounts = "tank@weekly /top zfs rw 0 0\n\
+                      tank/home@daily /snapshot zfs ro 0 0\n\
+                      archive/only@snap /only zfs ro 0 0\n\
+                      tank/home /home zfs rw 0 0\n\
+                      tank /tank zfs rw 0 0\n\
+                      /dev/disk@name /data ext4 rw 0 0\n";
+        assert_eq!(parse_mounts(mounts), vec!["/home", "/data"]);
     }
 
     #[test]

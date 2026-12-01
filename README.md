@@ -51,13 +51,15 @@ MONITOR_HTTP_PROBE_ALLOWLIST="192.0.2.1:443,[2001:db8::1]:80,latency.example:443
 
 ## 上报字段
 
-`src/collect.rs` 中的 `Facts` 与 `Metrics` 两个 struct 直接序列化为线上 JSON，是字段的权威定义。
+`src/collect.rs` 中的 `Facts` 与 `Metrics` 定义主机信息和完整采样的字段。
 
 - **`Facts`** 连接时上报一次：主机名、系统、内核、架构、虚拟化类型、CPU 型号与核数、内存与磁盘总量、本机 IPv4 / IPv6
 - **`Metrics`** 每 `--interval` 秒上报：CPU、负载、内存、swap、磁盘、网卡收发速率与内核累计计数器、TCP / UDP 连接数、进程数、运行时间
 
 `net_rx_total` / `net_tx_total` 为内核 lifetime 计数器，原样上报；`boot_id` 取自
 `/proc/sys/kernel/random/boot_id`，是 hub 判定主机重启的唯一依据，**不要删**。
+
+Agent v1.2.7 会在 WebSocket 握手中请求 `x-cmonitor-report-codec: delta-v1`。Hub 应答相同值时，新会话、计量范围变化或每 60 个样本发送一次完整基线，其余发送相对基线变化的指标。每帧都携带本次的双向绝对计数，缺测显式标记为空。没有协商成功时，继续发送原格式的完整上报。
 
 协议说明见 [hub 仓库](https://github.com/ClaraCora/Cmonitor)。
 

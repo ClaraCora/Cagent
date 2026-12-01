@@ -3,6 +3,7 @@
 mod collect;
 mod credentials;
 mod probe_policy;
+mod report;
 mod terminal;
 
 use probe_policy::Probes;
@@ -309,12 +310,15 @@ async fn session(
     request
         .headers_mut()
         .insert("authorization", format!("Bearer {token}").parse().context("token is not header-safe")?);
+    request.headers_mut().insert(report::HEADER, report::CODEC.parse()?);
     let config = socket_config();
     let connect = tokio_tungstenite::connect_async_with_config(request, Some(config), false);
-    let (mut ws, _) = tokio::time::timeout(CONNECT_DEADLINE, connect)
+    let (mut ws, response) = tokio::time::timeout(CONNECT_DEADLINE, connect)
         .await
         .with_context(|| format!("no connection after {}s", CONNECT_DEADLINE.as_secs()))?
         .context("connect")?;
+    let mut encoder = (response.headers().get(report::HEADER).is_some_and(|v| v == report::CODEC))
+        .then(report::Encoder::default);
     eprintln!("connected");
     *connected = Some(Instant::now());
     // The clock starts at the handshake and the hello below draws from it like
@@ -331,6 +335,7 @@ async fn session(
     } else {
         "available"
     });
+    facts["report_interval"] = serde_json::json!(interval);
     facts["network_interfaces"] = serde_json::json!(collect::active_interfaces());
     send(&mut ws, notify("hello", facts)?, remaining(last_frame)).await?;
 
@@ -343,7 +348,12 @@ async fn session(
     let result = loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let message = match notify("report", collector.collect()) {
+                let sample = collector.collect();
+                let encoded = match &mut encoder {
+                    Some(encoder) => encoder.encode(sample),
+                    None => notify("report", sample),
+                };
+                let message = match encoded {
                     Ok(message) => message,
                     Err(error) => break Err(error.into()),
                 };
